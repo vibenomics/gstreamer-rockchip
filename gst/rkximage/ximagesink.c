@@ -45,6 +45,7 @@
 #include <xf86drmMode.h>
 #include <drm_fourcc.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -99,7 +100,7 @@ GST_STATIC_PAD_TEMPLATE ("sink",
 enum
 {
   PROP_0,
-  PROP_DISPLAY,
+  PROP_DISPLAY, PROP_RENDER_RECTANGLE,
   PROP_SYNCHRONOUS,
   PROP_HANDLE_EVENTS,
   PROP_HANDLE_EXPOSE,
@@ -516,6 +517,10 @@ drm_ensure_allowed_caps (GstRkXImageSink * self, drmModePlane * plane,
 
     if ((!afbc && !rfbc) || linear)
       out_caps = gst_caps_merge (out_caps, caps);
+    else
+      /* afbc/rfbc copies were merged above; drop the linear
+       * original we never consumed. */
+      gst_caps_unref (caps);
   }
 
   self->allowed_caps = gst_caps_simplify (out_caps);
@@ -992,8 +997,16 @@ gst_kms_sink_drain (GstRkXImageSink * self)
    * In this case, the last_buffer will have a GstParentBufferMeta set. */
   parent_meta = gst_buffer_get_parent_buffer_meta (self->last_buffer);
   if (parent_meta) {
-    GstBuffer *dumb_buf;
-    dumb_buf = gst_kms_sink_copy_to_dumb_buffer (self, parent_meta->buffer);
+    GstBuffer *dumb_buf = NULL;
+
+    /* AFBC/RFBC buffers can't be CPU-memcpy'd into a dumb buffer; the
+     * copy attempt would just emit a spurious ERROR log on every caps
+     * change ("unable to copy FBC") and return NULL anyway. Skip it for
+     * compressed formats and fall straight through to the same
+     * last_buffer-ref path that the NULL-return fallback would use. */
+    if (!GST_VIDEO_INFO_IS_AFBC (&self->vinfo) &&
+        !GST_VIDEO_INFO_IS_RFBC (&self->vinfo))
+      dumb_buf = gst_kms_sink_copy_to_dumb_buffer (self, parent_meta->buffer);
     if (!dumb_buf)
       dumb_buf = gst_buffer_ref (self->last_buffer);
 
@@ -1222,8 +1235,46 @@ gst_x_image_sink_ximage_put (GstRkXImageSink * ximagesink, GstBuffer * buf)
   video_width = src.w;
   video_height = src.h;
 
-  gst_kms_sink_calculate_display_ratio (ximagesink, &ximagesink->vinfo,
-      &src.w, &src.h);
+  /* Drive the aspect-fit math from the visible-region dimensions
+   * (= GstVideoCropMeta region, or vinfo when no crop) instead of
+   * from vinfo->width/height directly.
+   *
+   * gst_kms_sink_calculate_display_ratio() reads its source dims
+   * from the GstVideoInfo it is handed and writes its scaled output
+   * into *scaled_width/*scaled_height (which alias src.w/src.h
+   * here). With AFBC sources from mppvideodec, the vinfo carries
+   * the framebuffer's tile-aligned padding (e.g. caps 320x544 for
+   * 320x540 visible content with a 4-row top guard band), so
+   * passing &ximagesink->vinfo computes the destination aspect
+   * against the padded geometry. The downstream center_rect call
+   * then pillarboxes/letterboxes inside the render rectangle by
+   * the padding-vs-visible delta, shifting the on-screen content by
+   * a few pixels in directions that depend on which axis is padded.
+   *
+   * video_width/video_height already hold the visible-region dims
+   * (saved out of src.w/src.h immediately above this comment). Pass
+   * them in via a shallow copy of vinfo with overridden width/
+   * height; PAR is intentionally preserved from the original vinfo
+   * because GstVideoCropMeta does not carry pixel-aspect-ratio.
+   *
+   * Defensive: if a malformed buffer surfaces degenerate crop dims
+   * (width or height <= 0), fall back to the original vinfo dims so
+   * the ratio call never sees zero. */
+  {
+    GstVideoInfo vis_info = ximagesink->vinfo;
+    gint vis_w = video_width;
+    gint vis_h = video_height;
+
+    if (vis_w <= 0 || vis_h <= 0) {
+      vis_w = GST_VIDEO_INFO_WIDTH (&ximagesink->vinfo);
+      vis_h = GST_VIDEO_INFO_HEIGHT (&ximagesink->vinfo);
+    }
+    vis_info.width = vis_w;
+    vis_info.height = vis_h;
+
+    gst_kms_sink_calculate_display_ratio (ximagesink, &vis_info,
+        &src.w, &src.h);
+  }
 
   dst.w = ximagesink->render_rect.w;
   dst.h = ximagesink->render_rect.h;
@@ -1234,8 +1285,20 @@ gst_x_image_sink_ximage_put (GstRkXImageSink * ximagesink, GstBuffer * buf)
 
   gst_video_sink_center_rect (src, dst, &result, TRUE);
 
-  result.x += ximagesink->render_rect.x;
-  result.y += ximagesink->render_rect.y;
+  /* Apply the render-rectangle origin ONLY when the window did not
+   * already move to it. rkximagesink-0001 XMoveResizeWindow()s internal
+   * windows to render_rect.{x,y}, so the xwindow_get_window_position()
+   * call below already reports that origin; adding it here as well
+   * programs the plane at twice the requested offset. Foreign windows
+   * (set_window_handle, internal = FALSE) are never moved, so for those
+   * render_rect really is still an offset inside the window and the add
+   * is correct -- which is what upstream assumed. This also keeps result
+   * window-relative for the colour-key fill and border draw below, which
+   * are X drawing calls into the window. See the patch header. */
+  if (!ximagesink->xwindow->internal) {
+    result.x += ximagesink->render_rect.x;
+    result.y += ximagesink->render_rect.y;
+  }
 
   /* Restore the real source size */
   src.w = video_width;
@@ -1269,9 +1332,15 @@ gst_x_image_sink_ximage_put (GstRkXImageSink * ximagesink, GstBuffer * buf)
     /* The FBC's width should align to 4 */
     src.w &= ~3;
 
-  GST_TRACE_OBJECT (ximagesink,
-      "drmModeSetPlane at (%i,%i) %ix%i sourcing at (%i,%i) %ix%i",
-      result.x, result.y, result.w, result.h, src.x, src.y, src.w, src.h);
+  GST_LOG_OBJECT (ximagesink,
+      "drmModeSetPlane plane=%u crtc=%u fb=%u dst=(%d,%d %dx%d) "
+      "src=(%d,%d %dx%d) fbc=%s",
+      ximagesink->plane_id, ximagesink->crtc_id, fb_id,
+      result.x, result.y, result.w, result.h,
+      src.x, src.y, src.w, src.h,
+      GST_VIDEO_INFO_IS_AFBC (&ximagesink->vinfo) ? "afbc" :
+      GST_VIDEO_INFO_IS_RFBC (&ximagesink->vinfo) ? "rfbc" :
+      "linear");
 
   ret = drmModeSetPlane (ximagesink->fd, ximagesink->plane_id,
       ximagesink->crtc_id, fb_id, 0, result.x, result.y, result.w, result.h,
@@ -1290,7 +1359,29 @@ gst_x_image_sink_ximage_put (GstRkXImageSink * ximagesink, GstBuffer * buf)
   }
 
   if (ret) {
-    GST_ERROR_OBJECT (ximagesink, "drmModesetplane failed: %d", ret);
+    gboolean fbc = GST_VIDEO_INFO_IS_AFBC (&ximagesink->vinfo) ||
+        GST_VIDEO_INFO_IS_RFBC (&ximagesink->vinfo);
+    /* VOP2 returns -ERANGE for at least three distinct rejections:
+     * AFBC super-block alignment, source-rect-outside-FB, and the
+     * AFBC downscale-ratio limit (~4x on rk356x cluster windows).
+     * Surface enough state to tell which one triggered. */
+    GST_ERROR_OBJECT (ximagesink,
+        "drmModeSetPlane failed: %d (%s) "
+        "plane=%u crtc=%u fb=%u dst=(%d,%d %dx%d) src=(%d,%d %dx%d) "
+        "fbc=%s%s%s%s%s downscale=%.2fx/%.2fx",
+        ret, g_strerror (-ret),
+        ximagesink->plane_id, ximagesink->crtc_id, fb_id,
+        result.x, result.y, result.w, result.h,
+        src.x, src.y, src.w, src.h,
+        GST_VIDEO_INFO_IS_AFBC (&ximagesink->vinfo) ? "afbc" :
+        GST_VIDEO_INFO_IS_RFBC (&ximagesink->vinfo) ? "rfbc" :
+        "linear",
+        (fbc && (src.x & 15)) ? " src.x!16-aligned" : "",
+        (fbc && (src.y & 15)) ? " src.y!16-aligned" : "",
+        (fbc && (src.w & 15)) ? " src.w!16-aligned" : "",
+        (fbc && (src.h & 15)) ? " src.h!16-aligned" : "",
+        result.w ? (gdouble) src.w / result.w : 0.0,
+        result.h ? (gdouble) src.h / result.h : 0.0);
     goto out;
   }
 
@@ -1458,6 +1549,27 @@ gst_x_image_sink_xwindow_new (GstRkXImageSink * ximagesink, gint width,
 
   XSync (ximagesink->xcontext->disp, FALSE);
 
+  /* If a render rectangle was requested before the xwindow existed
+   * (host pipeline calls set_render_rectangle in NULL state to pin
+   * the destination geometry before preroll), apply it now -- still
+   * under x_lock, synchronously -- so the very first show_frame's
+   * XTranslateCoordinates returns the requested origin instead of
+   * the WM's default placement (on bamboo-development the WM places
+   * borderless override children of the root at +2 px in y). Without
+   * this the preroll buffer that basesink pushes during READY->PAUSED
+   * programs drmModeSetPlane at the WM-placed origin and the user
+   * sees one frame at the wrong y offset before the post-PAUSED
+   * set_render_rectangle catches up. */
+  if (ximagesink->render_rect.w > 0 && ximagesink->render_rect.h > 0) {
+      XMoveResizeWindow (ximagesink->xcontext->disp, xwindow->win,
+                         ximagesink->render_rect.x,
+                         ximagesink->render_rect.y,
+                         ximagesink->render_rect.w,
+                         ximagesink->render_rect.h);
+      xwindow->width = ximagesink->render_rect.w;
+      xwindow->height = ximagesink->render_rect.h;
+      XSync (ximagesink->xcontext->disp, FALSE);
+  }
   g_mutex_unlock (&ximagesink->x_lock);
 
   gst_x_image_sink_xwindow_decorate (ximagesink, xwindow);
@@ -1880,6 +1992,9 @@ gst_x_image_sink_xcontext_get (GstRkXImageSink * ximagesink)
   /* ERRORS */
 unknown_format:
   {
+    XCloseDisplay (xcontext->disp);
+    g_mutex_unlock (&ximagesink->x_lock);
+    g_free (xcontext);
     GST_ERROR_OBJECT (ximagesink, "unknown format");
     return NULL;
   }
@@ -1946,6 +2061,83 @@ gst_x_image_sink_getcaps (GstBaseSink * bsink, GstCaps * filter)
   return out_caps;
 }
 
+/*
+ * Detach the DRM plane from its CRTC/FB and free the last bound FB.
+ *
+ * Called from setcaps() after the drain so the next show_frame programs
+ * the plane against the new caps from a clean state instead of trying
+ * to atomically reconfigure it in place. Without this, drmModeSetPlane
+ * refuses an in-place geometry change with -ERANGE on rk3566 when the
+ * new intrinsic exceeds the previous CRTC region (e.g. 320x540 NV12
+ * -> 3840x2160 NV12+AFBC), which propagates upstream as queue0
+ * "Internal data stream error".
+ *
+ * Safe to call when no plane is bound (early/late in the element
+ * lifecycle); the drmModeSetPlane(fb=0, crtc=0) call is a no-op for
+ * an unbound plane and last_fb_id is 0.
+ */
+static void
+gst_x_image_sink_release_plane (GstRkXImageSink * ximagesink)
+{
+  if (ximagesink->fd < 0 || ximagesink->plane_id < 0)
+    return;
+
+  GST_DEBUG_OBJECT (ximagesink,
+      "releasing DRM plane %d (was bound to fb %u) for caps reconfig",
+      ximagesink->plane_id, ximagesink->last_fb_id);
+
+  g_mutex_lock (&ximagesink->x_lock);
+  if (drmModeSetPlane (ximagesink->fd, ximagesink->plane_id,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) < 0)
+    GST_WARNING_OBJECT (ximagesink, "drmModeSetPlane(detach) failed: %s",
+        g_strerror (errno));
+  if (ximagesink->last_fb_id) {
+    drmModeRmFB (ximagesink->fd, ximagesink->last_fb_id);
+    ximagesink->last_fb_id = 0;
+  }
+  g_mutex_unlock (&ximagesink->x_lock);
+}
+
+/*
+ * Does the incoming format require the plane to be torn down and rebuilt?
+ *
+ * Only the properties that decide the framebuffer's layout matter here:
+ * pixel format, dimensions, and the compression modifier. Those are what
+ * drmModeSetPlane refuses to change in place (the -ERANGE that
+ * gst_x_image_sink_release_plane exists to avoid). Everything else that
+ * can differ between two caps -- pixel aspect ratio, colorimetry,
+ * framerate -- feeds the destination rectangle, which
+ * gst_x_image_sink_ximage_put recomputes on every frame anyway, so a
+ * change there needs no plane reset.
+ *
+ * vinfo.finfo is NULL until the first setcaps of this element instance
+ * completes, so there is nothing to compare against. Reset in that case:
+ * plane 305 is a hardware resource that outlives the process, and the
+ * supervisor forks a fresh GStreamerPipelines per restart, so the first
+ * setcaps may be facing geometry left bound by the previous child.
+ *
+ * Note this cannot be decided from last_fb_id. That field is declared in
+ * ximagesink.h and assigned 0 in three places, and nothing in the whole
+ * rkximage element ever assigns it a framebuffer, so it reads 0 forever.
+ */
+static gboolean
+gst_x_image_sink_plane_needs_reset (GstRkXImageSink * ximagesink,
+    const GstVideoInfo * next)
+{
+  const GstVideoInfo *cur = &ximagesink->vinfo;
+  gboolean rtnVal = TRUE;
+
+  if (cur->finfo != NULL) {
+    rtnVal = (GST_VIDEO_INFO_FORMAT (cur) != GST_VIDEO_INFO_FORMAT (next))
+        || (GST_VIDEO_INFO_WIDTH (cur) != GST_VIDEO_INFO_WIDTH (next))
+        || (GST_VIDEO_INFO_HEIGHT (cur) != GST_VIDEO_INFO_HEIGHT (next))
+        || (GST_VIDEO_INFO_IS_AFBC (cur) != GST_VIDEO_INFO_IS_AFBC (next))
+        || (GST_VIDEO_INFO_IS_RFBC (cur) != GST_VIDEO_INFO_IS_RFBC (next));
+  }
+
+  return rtnVal;
+}
+
 static gboolean
 gst_x_image_sink_setcaps (GstBaseSink * bsink, GstCaps * caps)
 {
@@ -1983,6 +2175,22 @@ gst_x_image_sink_setcaps (GstBaseSink * bsink, GstCaps * caps)
       GST_VIDEO_INFO_SET_RFBC (&info);
     else
       GST_VIDEO_INFO_UNSET_RFBC (&info);
+  }
+
+  /* Detach the plane from its CRTC/FB so the new caps program it from a
+   * clean state, but only when the format actually changed. setcaps runs
+   * on every renegotiation, and the supervisor cycles the pipeline
+   * through READY at each EOS, so an unconditional release blanks the
+   * plane once per clip even when the caps are identical to what is
+   * already programmed. */
+  if (gst_x_image_sink_plane_needs_reset (ximagesink, &info)) {
+    gst_x_image_sink_release_plane (ximagesink);
+  } else {
+    GST_DEBUG_OBJECT (ximagesink,
+        "caps unchanged (%dx%d %s afbc=%d) - keeping plane %d bound",
+        GST_VIDEO_INFO_WIDTH (&info), GST_VIDEO_INFO_HEIGHT (&info),
+        GST_VIDEO_INFO_NAME (&info), GST_VIDEO_INFO_IS_AFBC (&info),
+        ximagesink->plane_id);
   }
 
   GST_VIDEO_SINK_WIDTH (ximagesink) = info.width;
@@ -2370,12 +2578,37 @@ gst_x_image_sink_set_render_rectangle (GstVideoOverlay * overlay,
 {
   GstRkXImageSink *ximagesink = GST_X_IMAGE_SINK (overlay);
 
+  g_return_if_fail (ximagesink != NULL);
+  GST_DEBUG_OBJECT (ximagesink, "render rect x=%d, y=%d, width=%d, height=%d",
+		    x, y, width, height);
+
   ximagesink->render_rect.x = x;
   ximagesink->render_rect.y = y;
   ximagesink->render_rect.w = width;
   ximagesink->render_rect.h = height;
 
-  gst_x_image_sink_expose (GST_VIDEO_OVERLAY (ximagesink));
+  if (ximagesink->xcontext && ximagesink->xwindow) {
+      g_mutex_lock (&ximagesink->x_lock);
+      if (ximagesink->xwindow->internal) {
+          XMoveResizeWindow (ximagesink->xcontext->disp, ximagesink->xwindow->win,
+			     x, y, width, height);
+          ximagesink->xwindow->width = width;
+          ximagesink->xwindow->height = height;
+          /* Force the X server to process the move synchronously so
+           * the next show_frame()s XTranslateCoordinates returns the
+           * new window position. Without this, the next ~10 ms of
+           * in-flight frames race the async XMoveResizeWindow and
+           * render at the previous (pre-move) window y-offset; on
+           * bamboo-development this surfaces as a ~2 px vertical
+           * shift for the first 1-2 frames after every render-rect
+           * change. Same FALSE-discard idiom used by the existing
+           * XSync calls in xwindow_new / xwindow_decorate. */
+          XSync (ximagesink->xcontext->disp, FALSE);
+      }
+      g_mutex_unlock (&ximagesink->x_lock);
+  }
+
+  gst_x_image_sink_expose (overlay);
 }
 
 static void
@@ -2404,6 +2637,14 @@ gst_x_image_sink_set_property (GObject * object, guint prop_id,
   ximagesink = GST_X_IMAGE_SINK (object);
 
   switch (prop_id) {
+    case PROP_RENDER_RECTANGLE: {
+      const gchar *s = g_value_get_string (value);
+      gint x, y, w, h;
+      if (s && sscanf (s, "<%d,%d,%d,%d>", &x, &y, &w, &h) == 4) {
+        gst_video_overlay_set_render_rectangle (GST_VIDEO_OVERLAY (ximagesink), x, y, w, h);
+      }
+      break;
+    }
     case PROP_DISPLAY:
       ximagesink->display_name = g_strdup (g_value_get_string (value));
       break;
@@ -2460,6 +2701,11 @@ gst_x_image_sink_get_property (GObject * object, guint prop_id,
   ximagesink = GST_X_IMAGE_SINK (object);
 
   switch (prop_id) {
+    case PROP_RENDER_RECTANGLE:
+      g_value_take_string (value, g_strdup_printf ("%d,%d,%d,%d",
+          ximagesink->render_rect.x, ximagesink->render_rect.y,
+          ximagesink->render_rect.w, ximagesink->render_rect.h));
+      break;
     case PROP_DISPLAY:
       g_value_set_string (value, ximagesink->display_name);
       break;
@@ -2891,6 +3137,11 @@ gst_x_image_sink_class_init (GstRkXImageSinkClass * klass)
   g_object_class_install_property (gobject_class, PROP_PLANE_ID,
       g_param_spec_int ("plane-id", "Plane ID", "DRM plane id", -1, G_MAXINT32,
           -1, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_CONSTRUCT));
+  g_object_class_install_property (gobject_class, PROP_RENDER_RECTANGLE,
+      g_param_spec_string ("render-rectangle", "Render Rectangle",
+          "The render rectangle (x,y,width,height)",
+          NULL, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+
 
   g_object_class_install_property (gobject_class, PROP_FORCE_ASPECT_RATIO,
       g_param_spec_boolean ("force-aspect-ratio", "Force aspect ratio",

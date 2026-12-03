@@ -392,8 +392,21 @@ gst_mpp_dec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
     }
   }
 
-  if (self->ignore_error)
+  if (self->ignore_error) {
     self->mpi->control (self->mpp_ctx, MPP_DEC_SET_DISABLE_ERROR, NULL);
+
+    /* MPP_DEC_SET_DISABLE_ERROR on its own does not stop MPP marking frames.
+     * mpp_dec_put_frame() clears errinfo and discard only when disable_error
+     * AND dis_err_clr_mark are both set, and this is the only place either is
+     * issued -- so without the second control the marks survive and
+     * gst_mpp_dec_loop() drops every frame carrying one. Opt in by
+     * environment so a single build can be run both ways. */
+    if (g_getenv ("GST_MPP_DEC_CLEAR_ERR_MARK")) {
+      self->mpi->control (self->mpp_ctx, MPP_DEC_SET_DIS_ERR_CLR_MARK, NULL);
+      GST_WARNING_OBJECT (self, "clearing MPP error marks (damaged frames "
+          "will be rendered rather than dropped)");
+    }
+  }
 
   self->input_state = gst_video_codec_state_ref (state);
   return TRUE;
@@ -1015,10 +1028,10 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
     goto drop;
 
   if (!mpp_frame_get_buffer (mframe))
-    goto error;
+    goto error_no_buffer;
 
   if (mpp_frame_get_discard (mframe) || mpp_frame_get_errinfo (mframe))
-    goto error;
+    goto error_marked;
 
   if (!self->convert && gst_mpp_frame_info_changed (self->mpp_frame, mframe)) {
     self->task_ret = gst_mpp_dec_apply_info_change (decoder, mframe);
@@ -1029,7 +1042,7 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
   /* Get gst buffer (might be converted) */
   buffer = gst_mpp_dec_get_gst_buffer (decoder, mframe);
   if (!buffer)
-    goto error;
+    goto error_import;
 
   /* Truncate MPP's extra data */
   gst_buffer_resize (buffer, 0, GST_VIDEO_INFO_SIZE (&self->info));
@@ -1084,8 +1097,21 @@ info_change:
 no_frame:
   GST_WARNING_OBJECT (self, "no matched frame");
   goto out;
-error:
-  GST_WARNING_OBJECT (self, "can't process this frame");
+error_no_buffer:
+  GST_WARNING_OBJECT (self, "can't process this frame: MPP gave no buffer");
+  goto drop;
+error_marked:
+  /* discard and errinfo come from different branches in MPP: a reference
+   * frame is marked errinfo, a non-reference frame discard. Report them
+   * separately - which one appears says whether the loss propagates
+   * forward to the next keyframe. */
+  GST_WARNING_OBJECT (self,
+      "can't process this frame: MPP marked it discard=%u errinfo=%u",
+      (guint) mpp_frame_get_discard (mframe),
+      (guint) mpp_frame_get_errinfo (mframe));
+  goto drop;
+error_import:
+  GST_WARNING_OBJECT (self, "can't process this frame: buffer import failed");
   goto drop;
 drop:
   GST_DEBUG_OBJECT (self, "drop frame");
@@ -1182,8 +1208,21 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   else if (G_UNLIKELY (ret != GST_FLOW_OK))
     goto drop;
 
-  /* NOTE: Sub-class takes over the MPP packet when success */
-  mpkt = NULL;
+  /* Ownership of mpkt at this point depends on which init the
+   * sub-class used:
+   *   - mpp_packet_init_with_buffer() (e.g. JPEG): MPP zero-copies
+   *     the packet in mpp_put_packet's "has buffer" branch and
+   *     keeps it; we drop our reference here.
+   *   - mpp_packet_init() with no MppBuffer (e.g. h264/h265): MPP
+   *     mpp_packet_copy_init's an internal copy and tracks that
+   *     instead; the caller's wrapper is still owned by us and
+   *     leaks unless we deinit it.
+   * The output-side dec_loop only ever sees / deinits the internal
+   * copy off KEY_INPUT_PACKET, never our wrapper. */
+  if (mpp_packet_get_buffer (mpkt) == NULL)
+    mpp_packet_deinit (&mpkt);
+  else
+    mpkt = NULL;
   gst_buffer_unmap (frame->input_buffer, &mapinfo);
 
   /* No need to keep input arround */

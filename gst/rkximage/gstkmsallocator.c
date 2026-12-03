@@ -230,10 +230,20 @@ done:
 
   /* Validate the size to prevent overflow */
   if (kmsmem->bo->size < GST_VIDEO_INFO_SIZE (vinfo)) {
+    struct drm_mode_destroy_dumb destroy_arg = { 0, };
+
     GST_ERROR_OBJECT (allocator,
         "DUMB buffer has a size of %" G_GSIZE_FORMAT
         " but we require at least %" G_GSIZE_FORMAT " to hold a frame",
         kmsmem->bo->size, GST_VIDEO_INFO_SIZE (vinfo));
+
+    /* Release the kernel-side dumb BO before bailing; the caller
+     * will free the GstKMSMemory wrapper but it doesn't know to
+     * tear down the BO underneath. */
+    destroy_arg.handle = kmsmem->bo->handle;
+    drmIoctl (allocator->priv->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy_arg);
+    g_free (kmsmem->bo);
+    kmsmem->bo = NULL;
     return FALSE;
   }
 
